@@ -3,5 +3,6 @@ pandas==2.2.2
 scipy==1.15.3
 scikit-learn==1.6.1
 matplotlib==3.10.8
+mlflow-skinny==2.22.5
 pytest==9.2.0
 ruff==0.17.6

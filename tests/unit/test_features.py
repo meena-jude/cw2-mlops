@@ -1,8 +1,28 @@
 import numpy as np
+import pandas as pd
 import pytest
 
 from aiops import features
-from aiops.features import TARGET
+from aiops.features import DETECTION_COL, NEXT_DETECTION_COL, TARGET
+
+
+def test_next_detection_method_comes_from_the_next_hour_of_the_same_deployment(tmp_path):
+    t, h = pd.Timestamp("2024-01-01"), pd.Timedelta(hours=1)
+    pd.DataFrame({
+        "timestamp": [t, t + h, t + 2 * h, t + 4 * h, t, t + h],
+        "project": "p",
+        "environment": "prod",
+        "deployment_id": ["a", "a", "a", "a", "b", "b"],
+        "incident_now": [0, 1, 1, 1, 0, 1],
+        DETECTION_COL: ["none", "user_report", "alerting", "dashboard", "none", "alerting"],
+        TARGET: [1, 1, np.nan, 0, 1, 0],  # a@2h has a null target: dropped, but still "next"
+        "split": "val",
+    }).to_csv(tmp_path / "abt_clean.csv", index=False)
+    keys = features.load_keys(tmp_path, "val")
+    # a@4h follows a 2-hour gap and b@1h is the last hour: no next hour to report.
+    assert keys[NEXT_DETECTION_COL].fillna("-").tolist() == [
+        "user_report", "alerting", "-", "alerting", "-"
+    ]
 
 
 def test_load_split_separates_target(data_dir):

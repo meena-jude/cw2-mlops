@@ -11,6 +11,9 @@ TARGET = "incident_next_1h"
 NOW_COL = "pass__incident_now"
 SPLITS = ("train", "val", "test")
 KEY_COLS = ["timestamp", "project", "environment", "deployment_id", "incident_now"]
+DETECTION_COL = "inc_detection_method"
+NEXT_DETECTION_COL = "next_detection_method"
+DETECTION_METHODS = ("user_report", "alerting", "dashboard")
 
 
 def load_split(data_dir: str | Path, split: str) -> tuple[pd.DataFrame, pd.Series]:
@@ -26,12 +29,23 @@ def load_keys(data_dir: str | Path, split: str) -> pd.DataFrame:
     The model-ready files carry no keys. In abt_clean, rows with a null target
     were dropped by CW1, and the remaining rows of each split are in the same
     order as model_ready_<split>.csv.
+
+    Also adds next_detection_method: how the incident open in the NEXT hour of the
+    same deployment was detected (user_report / alerting / dashboard / none). It is
+    used only for reporting the early-warning catch rate, never as a feature.
     """
     abt = pd.read_csv(
         Path(data_dir) / "abt_clean.csv",
-        usecols=[*KEY_COLS, TARGET, "split"],
+        usecols=[*KEY_COLS, DETECTION_COL, TARGET, "split"],
         parse_dates=["timestamp"],
     )
+    # Shift before dropping null-target rows so every hour is seen; only use the
+    # next row when it really is the next hour.
+    ordered = abt.sort_values(["deployment_id", "timestamp"], kind="mergesort")
+    by_dep = ordered.groupby("deployment_id")
+    next_method = by_dep[DETECTION_COL].shift(-1)
+    next_hour = (by_dep["timestamp"].shift(-1) - ordered["timestamp"]) == pd.Timedelta(hours=1)
+    abt[NEXT_DETECTION_COL] = next_method.where(next_hour).reindex(abt.index)
     keys = abt[abt[TARGET].notna() & (abt["split"] == split)]
     return keys.drop(columns="split").reset_index(drop=True)
 

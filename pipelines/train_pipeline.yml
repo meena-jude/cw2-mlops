@@ -1,0 +1,87 @@
+$schema: https://azuremlschemas.azureedge.net/latest/pipelineJob.schema.json
+type: pipeline
+experiment_name: aiops-incident-early-warning
+display_name: train-pipeline
+description: >-
+  CD training pipeline: validate data -> hyperparameter sweep (val only) -> evaluate the
+  best trial on val and test against baselines. The regression gate and registration run
+  in GitHub Actions (cd-train.yml) on the evaluate step's report.json.
+tags:
+  project: cw2
+
+settings:
+  default_compute: azureml:cpu-cluster
+  continue_on_step_failure: false
+
+inputs:
+  data:
+    type: uri_folder
+    path: azureml:aiops-model-ready:1
+    mode: ro_mount
+  manifest:
+    type: uri_file
+    path: ../data/manifests/v1.json
+  model: hgb
+
+outputs:
+  candidate:
+    type: uri_folder
+
+jobs:
+  validate:
+    type: command
+    component: ../components/validate.yml
+    display_name: validate
+    inputs:
+      data: ${{parent.inputs.data}}
+      manifest: ${{parent.inputs.manifest}}
+
+  sweep_step:
+    type: sweep
+    display_name: sweep
+    trial: ../components/train.yml
+    inputs:
+      data: ${{parent.jobs.validate.outputs.checked}}
+      model: ${{parent.inputs.model}}
+    outputs:
+      model_output:
+        type: uri_folder
+    sampling_algorithm:
+      type: random
+      seed: 42
+    search_space:
+      learning_rate:
+        type: choice
+        values: [0.05, 0.1, 0.2]
+      max_depth:
+        type: choice
+        values: [0, 4, 8]
+      max_iter:
+        type: choice
+        values: [100, 200, 300]
+      l2_regularization:
+        type: choice
+        values: [0.0, 1.0]
+    objective:
+      goal: maximize
+      primary_metric: val_onset_pr_auc
+    limits:
+      max_total_trials: 10
+      max_concurrent_trials: 2
+      timeout: 3600
+      trial_timeout: 900
+    early_termination:
+      type: bandit
+      evaluation_interval: 1
+      delay_evaluation: 2
+      slack_factor: 0.1
+
+  evaluate:
+    type: command
+    component: ../components/evaluate.yml
+    display_name: evaluate
+    inputs:
+      data: ${{parent.jobs.validate.outputs.checked}}
+      model_dir: ${{parent.jobs.sweep_step.outputs.model_output}}
+    outputs:
+      candidate: ${{parent.outputs.candidate}}

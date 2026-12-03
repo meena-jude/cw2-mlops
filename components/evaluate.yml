@@ -1,0 +1,24 @@
+$schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
+type: command
+name: aiops_assess_candidate
+display_name: evaluate
+description: >-
+  Recomputes every metric from the best trial's saved model (val and test), refits the
+  persistence and logistic baselines and a no-incident_now ablation, runs the bootstrap
+  and behaviour checks, then saves and reloads the MLflow pyfunc. report.json feeds the
+  regression gate; model/ is what gets registered if the gate passes.
+code: ../src
+environment: azureml:aiops-sklearn:1
+inputs:
+  data:
+    type: uri_folder
+  model_dir:
+    type: uri_folder
+outputs:
+  candidate:
+    type: uri_folder
+command: >-
+  python -m aiops.assess
+  --data ${{inputs.data}}
+  --model_dir ${{inputs.model_dir}}
+  --out ${{outputs.candidate}}

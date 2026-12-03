@@ -1,0 +1,46 @@
+$schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
+type: command
+name: aiops_train_trial
+display_name: train-trial
+description: >-
+  One sweep trial. Fits the model on train, picks the alert threshold on validation
+  onset hours and logs val_onset_pr_auc as trees are added (for the bandit policy).
+  Scores validation only, so the test split is never seen during tuning.
+code: ../src
+environment: azureml:aiops-sklearn:1
+inputs:
+  data:
+    type: uri_folder
+  model:
+    type: string
+    default: hgb
+  learning_rate:
+    type: number
+    default: 0.1
+  max_depth:
+    type: integer
+    default: 0
+  max_iter:
+    type: integer
+    default: 200
+  l2_regularization:
+    type: number
+    default: 0.0
+  seed:
+    type: integer
+    default: 42
+outputs:
+  model_output:
+    type: uri_folder
+command: >-
+  python -m aiops.train
+  --data ${{inputs.data}}
+  --model ${{inputs.model}}
+  --threshold auto
+  --splits val
+  --learning_rate ${{inputs.learning_rate}}
+  --max_depth ${{inputs.max_depth}}
+  --max_iter ${{inputs.max_iter}}
+  --l2_regularization ${{inputs.l2_regularization}}
+  --seed ${{inputs.seed}}
+  --out ${{outputs.model_output}}

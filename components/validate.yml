@@ -1,0 +1,23 @@
+$schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
+type: command
+name: aiops_validate_data
+display_name: validate
+description: >-
+  Data tests before training. md5 and row counts must match data/manifests/v1.json
+  (git); schema, row alignment, no time leakage and label-rate checks follow. Only
+  checked files reach the later steps; any failure stops the pipeline.
+code: ../src
+environment: azureml:aiops-sklearn:1
+inputs:
+  data:
+    type: uri_folder
+  manifest:
+    type: uri_file
+outputs:
+  checked:
+    type: uri_folder
+command: >-
+  python -m aiops.validate
+  --data ${{inputs.data}}
+  --manifest ${{inputs.manifest}}
+  --out ${{outputs.checked}}

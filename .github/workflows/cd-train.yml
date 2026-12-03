@@ -1,0 +1,162 @@
+name: cd-train
+
+# Continuous training: a merge to main that changes code, components, pipeline, environment
+# or the data manifest retrains in Azure ML, then a regression gate decides whether the
+# candidate is registered. A failed gate keeps the champion and opens an issue.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "components/**"
+      - "pipelines/**"
+      - "environments/**"
+      - "data/manifests/**"
+      - "scripts/gate.py"
+      - ".github/workflows/cd-train.yml"
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "Candidate model (logreg = deliberately weaker run to show the gate blocking)"
+        type: choice
+        options: [hgb, logreg]
+        default: hgb
+
+permissions:
+  id-token: write
+  contents: read
+  issues: write
+
+concurrency:
+  group: cd-train
+  cancel-in-progress: false
+
+env:
+  RG: rg-cw2-mlops
+  WS: mlw-cw2
+  MODEL_NAME: aiops-ew
+  MODEL: ${{ inputs.model || 'hgb' }}
+
+jobs:
+  train-gate-register:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Azure login (OIDC, no secret)
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Set up Azure ML CLI
+        run: |
+          az extension add -n ml -y
+          az configure --defaults group="$RG" workspace="$WS"
+
+      - name: Submit training pipeline
+        run: |
+          EXTRA=()
+          if [ "$MODEL" != "hgb" ]; then
+            # Non-tree models ignore the search space, so one trial is enough.
+            EXTRA=(jobs.sweep_step.limits.max_total_trials=1
+                   jobs.sweep_step.limits.max_concurrent_trials=1)
+          fi
+          RUN=$(az ml job create -f pipelines/train_pipeline.yml \
+                  --set inputs.model="$MODEL" display_name="cd-$MODEL-${GITHUB_SHA::7}" \
+                        tags.git_sha="$GITHUB_SHA" tags.trigger="$GITHUB_EVENT_NAME" "${EXTRA[@]}" \
+                  --query name -o tsv)
+          echo "RUN=$RUN" >> "$GITHUB_ENV"
+          STUDIO=$(az ml job show -n "$RUN" --query services.Studio.endpoint -o tsv)
+          echo "Pipeline job: [$RUN]($STUDIO)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Wait for pipeline
+        run: |
+          while true; do
+            STATUS=$(az ml job show -n "$RUN" --query status -o tsv)
+            echo "$(date -u +%H:%M:%S) $STATUS"
+            case "$STATUS" in
+              Completed) break ;;
+              Failed|Canceled|NotResponding)
+                echo "::error::Pipeline $RUN ended as $STATUS (see Studio for the failing step)"
+                exit 1 ;;
+            esac
+            sleep 30
+          done
+
+      - name: Download candidate report
+        run: |
+          CHILD=$(az ml job list --parent-job-name "$RUN" \
+                    --query "[?display_name=='evaluate'].name | [0]" -o tsv)
+          if [ -n "$CHILD" ]; then
+            az ml job download -n "$CHILD" --output-name candidate --download-path cand
+          else
+            CHILD="$RUN"
+            az ml job download -n "$RUN" --output-name candidate --download-path cand
+          fi
+          REPORT=$(find cand -name report.json | head -n 1)
+          test -n "$REPORT" || { echo "::error::report.json not found"; exit 1; }
+          echo "CHILD=$CHILD" >> "$GITHUB_ENV"
+          echo "CAND_DIR=$(dirname "$REPORT")" >> "$GITHUB_ENV"
+
+      - name: Read registry (current champion)
+        run: |
+          if az ml model list -n "$MODEL_NAME" -o json > registry.json 2> list.err; then
+            echo "Registered versions: $(python3 -c 'import json; print(len(json.load(open("registry.json"))))')"
+          elif [ "$(az ml model list --query "length([?name=='$MODEL_NAME'])" -o tsv)" = "0" ]; then
+            echo "No $MODEL_NAME in the registry yet: the bar is the logistic baseline"
+            echo '[]' > registry.json
+          else
+            cat list.err; exit 1
+          fi
+
+      - name: Regression gate
+        id: gate
+        run: |
+          python3 scripts/gate.py --report "$CAND_DIR/report.json" --registry registry.json \
+            --manifest data/manifests/v1.json --git-sha "$GITHUB_SHA" \
+            --pipeline-job "$RUN" --out gate
+
+      - name: Register candidate as the new champion
+        if: steps.gate.outcome == 'success'
+        run: |
+          mapfile -t TAGS < gate/tags.txt
+          DESC="CD run $RUN, commit ${GITHUB_SHA::7}; passed the regression gate"
+          if ! az ml model create --name "$MODEL_NAME" --type mlflow_model \
+                 --path "azureml://jobs/$CHILD/outputs/candidate/paths/model" \
+                 --description "$DESC" --tags "${TAGS[@]}" -o none; then
+            echo "::warning::job-output path failed; registering the downloaded copy"
+            az ml model create --name "$MODEL_NAME" --type mlflow_model \
+              --path "$CAND_DIR/model" --description "$DESC" --tags "${TAGS[@]}" -o none
+          fi
+          VERSION=$(az ml model list -n "$MODEL_NAME" --query "max_by(@, &to_number(version)).version" -o tsv)
+          echo "Registered **$MODEL_NAME:$VERSION**" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Open issue when the gate blocks a model
+        if: failure() && steps.gate.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            cat gate/summary.md
+            echo
+            echo "Commit: $GITHUB_SHA. Azure ML pipeline job: \`$RUN\`."
+            echo "Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "The champion stays in the registry; nothing was registered."
+          } > issue.md
+          gh issue create --repo "$GITHUB_REPOSITORY" \
+            --title "Regression gate blocked $MODEL candidate (${GITHUB_SHA::7})" \
+            --body-file issue.md
+
+      - name: Keep gate evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gate-${{ github.run_id }}
+          path: |
+            ${{ env.CAND_DIR }}/report.json
+            gate/
+            registry.json
+          if-no-files-found: ignore

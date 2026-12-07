@@ -91,7 +91,7 @@ jobs:
           az ml model download -n "$MODEL_NAME" -v "$V" --download-path model
           # az ml has no "data download", so copy the data asset's folder from its datastore.
           DATA_PATH=$(az ml data show -n aiops-model-ready -v 1 --query path -o tsv)
-          DS=${DATA_PATH#/datastores/}; DS=${DS%%/}
+          DS=${DATA_PATH#*/datastores/}; DS=${DS%%/*}
           PREFIX=${DATA_PATH#*/paths/}; PREFIX=${PREFIX%/}
           ACCOUNT=$(az ml datastore show -n "$DS" --query account_name -o tsv)
           CONTAINER=$(az ml datastore show -n "$DS" --query container_name -o tsv)

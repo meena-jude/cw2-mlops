@@ -89,7 +89,17 @@ jobs:
           V: ${{ steps.version.outputs.version }}
         run: |
           az ml model download -n "$MODEL_NAME" -v "$V" --download-path model
-          az ml data download -n aiops-model-ready -v 1 --download-path data
+          # az ml has no "data download", so copy the data asset's folder from its datastore.
+          DATA_PATH=$(az ml data show -n aiops-model-ready -v 1 --query path -o tsv)
+          DS=${DATA_PATH#/datastores/}; DS=${DS%%/}
+          PREFIX=${DATA_PATH#*/paths/}; PREFIX=${PREFIX%/}
+          ACCOUNT=$(az ml datastore show -n "$DS" --query account_name -o tsv)
+          CONTAINER=$(az ml datastore show -n "$DS" --query container_name -o tsv)
+          KEY=$(az storage account keys list -n "$ACCOUNT" -g "$RG" --query "[0].value" -o tsv)
+          echo "::add-mask::$KEY"
+          echo "Data asset aiops-model-ready:1 -> $ACCOUNT/$CONTAINER/$PREFIX"
+          az storage blob download-batch --account-name "$ACCOUNT" --account-key "$KEY" \
+            -s "$CONTAINER" --pattern "$PREFIX/*" -d data --only-show-errors -o none
           TEST=$(find data -name model_ready_test.csv | head -n 1)
           test -n "$TEST" || { echo "::error::model_ready_test.csv not found"; exit 1; }
           echo "DATA_DIR=$(dirname "$TEST")" >> "$GITHUB_ENV"

@@ -1,0 +1,7 @@
+$schema: https://azuremlschemas.azureedge.net/latest/batchEndpoint.schema.json
+name: aiops-batch-b01041672
+description: Hourly bulk scoring of model-ready files (no always-on compute)
+auth_mode: aad_token
+tags:
+  project: cw2
+  env: demo

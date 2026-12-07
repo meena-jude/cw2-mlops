@@ -1,0 +1,9 @@
+# Runner-side serving stack for cd-deploy's dev job (same pins as endpoints/env/conda-serve.yml).
+numpy==2.2.6
+pandas==2.2.2
+scipy==1.15.3
+scikit-learn==1.6.1
+mlflow-skinny==2.22.5
+azureml-inference-server-http==1.6.1
+locust==2.48.0
+matplotlib==3.10.8

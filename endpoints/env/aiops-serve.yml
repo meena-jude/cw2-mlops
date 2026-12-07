@@ -1,0 +1,10 @@
+$schema: https://azuremlschemas.azureedge.net/latest/environment.schema.json
+name: aiops-serve
+version: "1"
+image: mcr.microsoft.com/azureml/openmpi5.0-ubuntu24.04:20261122.v1
+conda_file: conda-serve.yml
+description: >-
+  Serving image for the online and batch endpoints: the training pins
+  (environments/conda.yml) plus the Azure ML inference server and batch runtime.
+tags:
+  project: cw2

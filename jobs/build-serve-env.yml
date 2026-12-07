@@ -1,0 +1,13 @@
+$schema: https://azuremlschemas.azureedge.net/latest/commandJob.schema.json
+# Builds the aiops-serve image once on cpu-cluster (ACR Tasks are blocked in this
+# subscription) and proves the serving packages import, before any deployment uses it.
+type: command
+experiment_name: aiops-serving
+display_name: build-serve-env
+command: >-
+  python -c "import sklearn, mlflow, azureml_inference_server_http, azureml.core;
+  print('sklearn', sklearn.__version__, 'mlflow', mlflow.__version__, 'serve env OK')"
+environment: azureml:aiops-serve:1
+compute: azureml:cpu-cluster
+tags:
+  project: cw2

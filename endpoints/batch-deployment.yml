@@ -1,0 +1,25 @@
+$schema: https://azuremlschemas.azureedge.net/latest/modelBatchDeployment.schema.json
+# Each input file is one mini-batch; batch_score.py writes <file>_scored.csv to the
+# job's "score" output. cpu-cluster scales to zero, so idle cost is nil.
+name: hourly
+endpoint_name: aiops-batch-b01041672
+type: model
+model: azureml:aiops-ew:1
+code_configuration:
+  code: code
+  scoring_script: batch_score.py
+environment: azureml:aiops-serve:1
+compute: azureml:cpu-cluster
+resources:
+  instance_count: 1
+settings:
+  max_concurrency_per_instance: 1
+  mini_batch_size: 1
+  output_action: summary_only
+  retry_settings:
+    max_retries: 1
+    timeout: 600
+  error_threshold: -1
+  logging_level: info
+tags:
+  project: cw2

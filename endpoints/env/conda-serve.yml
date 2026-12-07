@@ -1,0 +1,15 @@
+name: aiops-serve
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - pip
+  - pip:
+      - numpy==2.2.6
+      - pandas==2.2.2
+      - scipy==1.15.3
+      - scikit-learn==1.6.1
+      - mlflow-skinny==2.22.5
+      - azureml-inference-server-http==1.6.1
+      - azureml-core==1.61.0.post4
+      - azureml-dataset-runtime[fuse]==1.62.0.post1

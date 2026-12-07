@@ -1,0 +1,9 @@
+$schema: https://azuremlschemas.azureedge.net/latest/managedOnlineEndpoint.schema.json
+# Real-time scoring. cd-deploy sets tags.expires_utc (now + 4 h) so teardown-guard
+# deletes the endpoint if it is forgotten.
+name: aiops-ew-b01041672
+description: AIOps incident early warning (probability of an incident in the next hour)
+auth_mode: key
+tags:
+  project: cw2
+  env: demo

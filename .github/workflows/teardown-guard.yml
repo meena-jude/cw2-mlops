@@ -1,0 +1,73 @@
+name: teardown-guard
+
+# Cost guard: every 2 hours, delete demo online endpoints (tag env=demo) whose
+# expires_utc tag has passed. cd-deploy sets the tag to now + 4 h on every run.
+# Run manually with delete_all to remove every demo endpoint (online and batch)
+# and the autoscale setting at the end of a session.
+on:
+  schedule:
+    - cron: "23 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      delete_all:
+        description: "Delete all demo endpoints now, whatever their expiry"
+        type: boolean
+        default: false
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: teardown-guard
+  cancel-in-progress: false
+
+env:
+  RG: rg-cw2-mlops
+  WS: mlw-cw2
+  DELETE_ALL: ${{ github.event_name == 'workflow_dispatch' && inputs.delete_all }}
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Azure login (OIDC, no secret)
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Set up Azure ML CLI
+        run: |
+          az extension add -n ml -y
+          az configure --defaults group="$RG" workspace="$WS"
+
+      - name: Delete expired online endpoints
+        run: |
+          NOW=$(date -u +%s)
+          echo "| Endpoint | Expires (UTC) | Action |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          az ml online-endpoint list --query "[?tags.env=='demo'].[name, tags.expires_utc]" -o tsv |
+          while read -r NAME EXPIRES; do
+            [ -n "$NAME" ] || continue
+            if [ "$DELETE_ALL" = "true" ] || [ -z "$EXPIRES" ] || [ "$EXPIRES" = "None" ] ||
+               [ "$(date -u -d "$EXPIRES" +%s)" -le "$NOW" ]; then
+              az ml online-endpoint delete -n "$NAME" --yes --no-wait || true
+              az monitor autoscale delete -g "$RG" -n aiops-ew-autoscale 2>/dev/null || true
+              ACTION="deleted"
+            else
+              ACTION="kept"
+            fi
+            echo "$NAME expires ${EXPIRES:-?}: $ACTION"
+            echo "| $NAME | ${EXPIRES:-none} | $ACTION |" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Delete batch endpoints (delete_all only)
+        if: env.DELETE_ALL == 'true'
+        run: |
+          for NAME in $(az ml batch-endpoint list --query "[?tags.env=='demo'].name" -o tsv); do
+            az ml batch-endpoint delete -n "$NAME" --yes --no-wait || true
+            echo "Batch endpoint $NAME: deleted" >> "$GITHUB_STEP_SUMMARY"
+          done

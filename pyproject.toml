@@ -1,12 +1,12 @@
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-src = ["src", "scripts", "tests"]
+src = ["src", "scripts", "tests", "endpoints/code"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
 
 [tool.pytest.ini_options]
-pythonpath = ["src", "scripts"]
+pythonpath = ["src", "scripts", "endpoints/code"]
 testpaths = ["tests"]
 addopts = "-ra"

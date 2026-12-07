@@ -1,0 +1,411 @@
+name: cd-deploy
+
+# Continuous delivery of a registered model to the real-time endpoint, in three stages:
+#   dev        - the model is served on the runner by the same inference server and
+#                score.py, and the integration + labelled live tests run against it.
+#   staging    - the model goes to the idle blue/green slot at 0 % traffic and the same
+#                tests run against it through Azure; then load test and shadow traffic.
+#   production - needs approval (GitHub environment "production"); 90/10 canary, then
+#                100 %, old slot retired, registry tagged stage=production, autoscale set.
+# A failure in staging deletes the new slot; a failed canary returns traffic to the old slot.
+on:
+  workflow_dispatch:
+    inputs:
+      model_version:
+        description: "aiops-ew version to deploy (latest = newest registered)"
+        default: latest
+      run_load_test:
+        description: "Run the stepped load test on the new slot (about 20 min)"
+        type: boolean
+        default: true
+  workflow_run:
+    workflows: [cd-train]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: cd-deploy
+  cancel-in-progress: false
+
+env:
+  RG: rg-cw2-mlops
+  WS: mlw-cw2
+  MODEL_NAME: aiops-ew
+  ENDPOINT: aiops-ew-b01041672
+  TTL_HOURS: "4"
+  RUN_LOAD: ${{ github.event_name == 'workflow_dispatch' && inputs.run_load_test }}
+
+jobs:
+  dev:
+    # A new model registered by cd-train deploys automatically; production still waits for approval.
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: tests/requirements-serve.txt
+
+      - name: Install the serving stack (same pins as the endpoint image)
+        run: pip install -r tests/requirements-serve.txt
+
+      - name: Azure login (OIDC, no secret)
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Set up Azure ML CLI
+        run: |
+          az extension add -n ml -y
+          az configure --defaults group="$RG" workspace="$WS"
+
+      - name: Resolve model version
+        id: version
+        env:
+          REQUESTED: ${{ inputs.model_version }}
+        run: |
+          V="${REQUESTED:-latest}"
+          if [ "$V" = "latest" ]; then
+            V=$(az ml model list -n "$MODEL_NAME" --query "max_by(@, &to_number(version)).version" -o tsv)
+          fi
+          az ml model show -n "$MODEL_NAME" -v "$V" --query "{version:version, tags:tags}" -o json
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "Deploying **$MODEL_NAME:$V** (trigger: $GITHUB_EVENT_NAME)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Download model and test data
+        env:
+          V: ${{ steps.version.outputs.version }}
+        run: |
+          az ml model download -n "$MODEL_NAME" -v "$V" --download-path model
+          az ml data download -n aiops-model-ready -v 1 --download-path data
+          TEST=$(find data -name model_ready_test.csv | head -n 1)
+          test -n "$TEST" || { echo "::error::model_ready_test.csv not found"; exit 1; }
+          echo "DATA_DIR=$(dirname "$TEST")" >> "$GITHUB_ENV"
+
+      - name: Build the labelled live sample (250 stratified test rows)
+        run: PYTHONPATH=src python scripts/make_live_sample.py --data "$DATA_DIR" --model model --out live_sample.json
+
+      - name: Start the inference server on the runner
+        env:
+          V: ${{ steps.version.outputs.version }}
+        run: |
+          export AZUREML_MODEL_DIR="$PWD/model" MODEL_VERSION="$V"
+          nohup azmlinfsrv --entry_script endpoints/code/score.py --model_dir "$PWD/model" \
+            --port 5001 > server.log 2>&1 &
+          for _ in $(seq 1 60); do
+            curl -sf http://127.0.0.1:5001/ > /dev/null && break
+            sleep 2
+          done
+          curl -sf http://127.0.0.1:5001/ > /dev/null || { cat server.log; exit 1; }
+
+      - name: Integration and labelled live tests (dev)
+        env:
+          SCORING_URI: http://127.0.0.1:5001/score
+          LIVE_SAMPLE: live_sample.json
+          EXPECT_VERSION: ${{ steps.version.outputs.version }}
+          LIVE_REPORT: dev_live.md
+        run: |
+          pytest tests/integration -v -p no:cacheprovider
+          { echo "### Dev (inference server on the runner)"; cat dev_live.md; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Server log on failure
+        if: failure()
+        run: tail -n 100 server.log || true
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: live-sample
+          path: live_sample.json
+
+  staging:
+    needs: dev
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    outputs:
+      slot: ${{ steps.slots.outputs.slot }}
+      live: ${{ steps.slots.outputs.live }}
+      live_version: ${{ steps.slots.outputs.live_version }}
+    env:
+      V: ${{ needs.dev.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: tests/requirements-serve.txt
+
+      - name: Install test tools
+        run: pip install -r tests/requirements-serve.txt
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: live-sample
+
+      - name: Azure login (OIDC, no secret)
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Set up Azure ML CLI
+        run: |
+          az extension add -n ml -y
+          az configure --defaults group="$RG" workspace="$WS"
+
+      - name: Ensure the serving environment image exists
+        run: bash scripts/ensure_serve_env.sh
+
+      - name: Create or refresh the endpoint (expires in ${{ env.TTL_HOURS }} h)
+        run: |
+          EXPIRES=$(date -u -d "+$TTL_HOURS hours" +%Y-%m-%dT%H:%MZ)
+          if az ml online-endpoint show -n "$ENDPOINT" -o none 2>/dev/null; then
+            az ml online-endpoint update -n "$ENDPOINT" --set tags.expires_utc="$EXPIRES" -o none
+          else
+            az ml online-endpoint create -f endpoints/online-endpoint.yml --set tags.expires_utc="$EXPIRES" -o none
+          fi
+          echo "Endpoint \`$ENDPOINT\` expires $EXPIRES (teardown-guard deletes it after that)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Pick the idle slot (blue/green)
+        id: slots
+        run: |
+          LIVE=$(az ml online-endpoint show -n "$ENDPOINT" --query traffic -o json | python -c '
+          import json, sys
+          t = json.load(sys.stdin) or {}
+          live = [k for k, v in t.items() if v > 0]
+          print(max(live, key=t.get) if live else "")')
+          if [ "$LIVE" = "blue" ]; then SLOT=green; else SLOT=blue; fi
+          LIVE_VERSION=""
+          if [ -n "$LIVE" ]; then
+            M=$(az ml online-deployment show -e "$ENDPOINT" -n "$LIVE" --query model -o tsv)
+            LIVE_VERSION="${M##*[/:]}"
+          fi
+          DEPLOYED=$(az ml online-deployment list -e "$ENDPOINT" --query "[].name" -o tsv)
+          if grep -qx "$SLOT" <<< "$DEPLOYED"; then
+            echo "Removing stale idle slot $SLOT"
+            az ml online-endpoint update -n "$ENDPOINT" --mirror-traffic "$SLOT=0" -o none || true
+            az ml online-deployment delete -e "$ENDPOINT" -n "$SLOT" --yes
+          fi
+          {
+            echo "slot=$SLOT"
+            echo "live=$LIVE"
+            echo "live_version=$LIVE_VERSION"
+          } >> "$GITHUB_OUTPUT"
+          echo "SLOT=$SLOT" >> "$GITHUB_ENV"
+          echo "Live: ${LIVE:-none} ${LIVE_VERSION:+(v$LIVE_VERSION)}; new slot: **$SLOT** (v$V)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Deploy v${{ env.V }} to the idle slot at 0 % traffic
+        id: deploy
+        run: |
+          az ml online-deployment create -f endpoints/online-deployment.yml \
+            --set name="$SLOT" model="azureml:$MODEL_NAME:$V" tags.git_sha="$GITHUB_SHA" -o none
+
+      - name: Endpoint URI and key (masked)
+        run: |
+          KEY=$(az ml online-endpoint get-credentials -n "$ENDPOINT" --query primaryKey -o tsv)
+          echo "::add-mask::$KEY"
+          echo "SCORING_KEY=$KEY" >> "$GITHUB_ENV"
+          echo "SCORING_URI=$(az ml online-endpoint show -n "$ENDPOINT" --query scoring_uri -o tsv)" >> "$GITHUB_ENV"
+
+      - name: Integration and labelled live tests (staging slot)
+        env:
+          DEPLOYMENT: ${{ env.SLOT }}
+          LIVE_SAMPLE: live_sample.json
+          EXPECT_VERSION: ${{ env.V }}
+          AUTH_REQUIRED: "1"
+          LIVE_REPORT: staging_live.md
+        run: |
+          pytest tests/integration -v -p no:cacheprovider
+          { echo "### Staging (slot $SLOT through Azure, 0 % traffic)"; cat staging_live.md; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Load test (1 instance, then 2)
+        if: env.RUN_LOAD == 'true'
+        continue-on-error: true
+        env:
+          DEPLOYMENT: ${{ env.SLOT }}
+          LIVE_SAMPLE: live_sample.json
+        run: |
+          LOAD_CSV=load_1x.csv locust -f tests/load/locustfile.py --headless --only-summary || true
+          az ml online-deployment update -e "$ENDPOINT" -n "$SLOT" --set instance_count=2 -o none
+          LOAD_CSV=load_2x.csv locust -f tests/load/locustfile.py --headless --only-summary || true
+          python scripts/load_report.py --csv load_1x.csv --label "1 instance" \
+            --csv load_2x.csv --label "2 instances" --out load_report
+          python scripts/autoscale_from_load.py --report load_report.json --quota-max 2 --out autoscale.json
+          {
+            echo "### Load test (slot $SLOT)"
+            cat load_report.md
+            echo
+            echo "Autoscale policy: $(python -c 'import json; print(json.load(open("autoscale.json"))["reason"])')"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Scale the new slot back to 1 instance
+        if: always() && env.RUN_LOAD == 'true' && steps.deploy.outcome == 'success'
+        run: az ml online-deployment update -e "$ENDPOINT" -n "$SLOT" --set instance_count=1 -o none
+
+      - name: Shadow test (mirror 10 % of live traffic to the new slot)
+        if: steps.slots.outputs.live != ''
+        env:
+          LIVE_VERSION: ${{ steps.slots.outputs.live_version }}
+        run: |
+          az ml online-endpoint update -n "$ENDPOINT" --mirror-traffic "$SLOT=10" -o none
+          python scripts/probe_traffic.py --n 200 --rows 5 --expect-version "$LIVE_VERSION" \
+            --sample live_sample.json --markdown shadow.md
+          az ml online-endpoint update -n "$ENDPOINT" --mirror-traffic "$SLOT=0" -o none
+          sleep 60
+          COPIES=$(az ml online-deployment get-logs -e "$ENDPOINT" -n "$SLOT" --lines 3000 \
+                     | grep -c '"rows": 5,' || true)
+          {
+            echo "### Shadow"
+            cat shadow.md
+            echo
+            echo "Mirrored copies scored by $SLOT (v$V), responses discarded: **$COPIES**"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$COPIES" = "0" ]; then
+            echo "::warning::no mirrored requests found in the $SLOT log yet (log delay?)"
+          fi
+
+      - name: Keep staging evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: staging-${{ github.run_id }}
+          path: |
+            staging_live.md
+            load_report.*
+            autoscale.json
+            shadow.md
+          if-no-files-found: ignore
+
+      - name: Roll back - delete the failed slot
+        if: failure() && steps.slots.outputs.slot != ''
+        run: |
+          az ml online-deployment get-logs -e "$ENDPOINT" -n "$SLOT" --lines 100 || true
+          az ml online-endpoint update -n "$ENDPOINT" --mirror-traffic "$SLOT=0" -o none || true
+          az ml online-deployment delete -e "$ENDPOINT" -n "$SLOT" --yes --no-wait || true
+          echo "Staging failed: slot $SLOT deleted, live traffic untouched" >> "$GITHUB_STEP_SUMMARY"
+
+  production:
+    needs: [dev, staging]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: production
+    env:
+      V: ${{ needs.dev.outputs.version }}
+      SLOT: ${{ needs.staging.outputs.slot }}
+      LIVE: ${{ needs.staging.outputs.live }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: live-sample
+
+      - name: Fetch the autoscale policy from the load test (if one ran)
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: staging-${{ github.run_id }}
+          path: staging
+
+      - name: Azure login (OIDC, environment production)
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Set up Azure ML CLI
+        run: |
+          az extension add -n ml -y
+          az configure --defaults group="$RG" workspace="$WS"
+
+      - name: Endpoint URI and key (masked)
+        run: |
+          KEY=$(az ml online-endpoint get-credentials -n "$ENDPOINT" --query primaryKey -o tsv)
+          echo "::add-mask::$KEY"
+          echo "SCORING_KEY=$KEY" >> "$GITHUB_ENV"
+          echo "SCORING_URI=$(az ml online-endpoint show -n "$ENDPOINT" --query scoring_uri -o tsv)" >> "$GITHUB_ENV"
+
+      - name: Canary 90/10, then 100 %
+        run: |
+          if [ -z "$LIVE" ]; then
+            echo "First deployment: $SLOT takes 100 % (no canary needed)"
+            az ml online-endpoint update -n "$ENDPOINT" --traffic "$SLOT=100" -o none
+          else
+            az ml online-endpoint update -n "$ENDPOINT" --traffic "$LIVE=90 $SLOT=10" -o none
+            sleep 30
+            if ! python scripts/probe_traffic.py --n 200 --expect-version "$V" \
+                   --sample live_sample.json --markdown canary.md; then
+              az ml online-endpoint update -n "$ENDPOINT" --traffic "$LIVE=100 $SLOT=0" -o none
+              { echo "### Canary failed - rolled back to $LIVE"; cat canary.md; } >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            { echo "### Canary ($LIVE 90 / $SLOT 10)"; cat canary.md; } >> "$GITHUB_STEP_SUMMARY"
+            az ml online-endpoint update -n "$ENDPOINT" --traffic "$SLOT=100" -o none
+          fi
+          python scripts/probe_traffic.py --n 20 --expect-version "$V" --sample live_sample.json \
+            --markdown smoke.md
+          { echo "### After promotion"; cat smoke.md; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Retire the old slot
+        if: env.LIVE != ''
+        run: az ml online-deployment delete -e "$ENDPOINT" -n "$LIVE" --yes --no-wait
+
+      - name: Tag the registry (stage=production; previous champion archived)
+        run: |
+          for OLD in $(az ml model list -n "$MODEL_NAME" \
+                         --query "[?tags.stage=='production' && version!='$V'].version" -o tsv); do
+            az ml model update -n "$MODEL_NAME" -v "$OLD" --set tags.stage=archived -o none
+          done
+          az ml model update -n "$MODEL_NAME" -v "$V" --set tags.stage=production \
+            tags.deployed_slot="$SLOT" tags.deploy_run="$GITHUB_RUN_ID" -o none
+          echo "Registry: **$MODEL_NAME:$V** tagged \`stage=production\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Autoscale from the load-test result
+        run: |
+          POLICY=$(find staging -name autoscale.json 2>/dev/null | head -n 1)
+          if [ -z "$POLICY" ]; then
+            echo "No load test in this run: autoscale not changed" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          read -r MIN MAX < <(python -c "import json; p=json.load(open('$POLICY')); print(p['min_count'], p['max_count'])")
+          DEP_ID=$(az ml online-deployment show -e "$ENDPOINT" -n "$SLOT" --query id -o tsv)
+          az monitor autoscale delete -g "$RG" -n aiops-ew-autoscale 2>/dev/null || true
+          az monitor autoscale create -g "$RG" -n aiops-ew-autoscale --resource "$DEP_ID" \
+            --min-count "$MIN" --max-count "$MAX" --count "$MIN" -o none
+          python -c "import json; [print(r['condition'] + '|' + r['scale']) for r in json.load(open('$POLICY'))['rules']]" |
+          while IFS='|' read -r COND SCALE; do
+            # shellcheck disable=SC2086
+            az monitor autoscale rule create -g "$RG" --autoscale-name aiops-ew-autoscale \
+              --condition "$COND" --scale $SCALE -o none
+          done
+          echo "Autoscale on $SLOT: min $MIN, max $MAX instances (CPU > 70 % out, < 30 % in)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the endpoint for the demo (another ${{ env.TTL_HOURS }} h)
+        run: |
+          EXPIRES=$(date -u -d "+$TTL_HOURS hours" +%Y-%m-%dT%H:%MZ)
+          az ml online-endpoint update -n "$ENDPOINT" --set tags.expires_utc="$EXPIRES" -o none
+          echo "Endpoint expires $EXPIRES" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Client demo (request and response)
+        run: |
+          python scripts/client_demo.py --markdown demo.md
+          cat demo.md >> "$GITHUB_STEP_SUMMARY"

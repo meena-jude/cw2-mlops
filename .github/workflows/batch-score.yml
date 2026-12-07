@@ -1,0 +1,119 @@
+name: batch-score
+
+# Bulk scoring through the batch endpoint: every model_ready_*.csv in the registered data
+# asset is scored on cpu-cluster (scales to zero, so no idle cost), timed at 1 and 2
+# instances, and the output is checked against the data manifest (row counts, metrics).
+on:
+  workflow_dispatch:
+    inputs:
+      model_version:
+        description: "aiops-ew version (production = the version tagged stage=production)"
+        default: production
+      instance_counts:
+        description: "Space-separated instance counts to time (cpu-cluster max is 2)"
+        default: "1 2"
+
+permissions:
+  id-token: write
+  contents: read
+
+# Same group as cd-deploy: batch nodes and a load test together would exceed the vCPU quota.
+concurrency:
+  group: cd-deploy
+  cancel-in-progress: false
+
+env:
+  RG: rg-cw2-mlops
+  WS: mlw-cw2
+  MODEL_NAME: aiops-ew
+  BATCH_ENDPOINT: aiops-batch-b01041672
+
+jobs:
+  batch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install the checker
+        run: pip install pandas==2.2.2
+
+      - name: Azure login (OIDC, no secret)
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Set up Azure ML CLI
+        run: |
+          az extension add -n ml -y
+          az configure --defaults group="$RG" workspace="$WS"
+
+      - name: Resolve model version
+        env:
+          REQUESTED: ${{ inputs.model_version }}
+        run: |
+          V="${REQUESTED:-production}"
+          if [ "$V" = "production" ]; then
+            V=$(az ml model list -n "$MODEL_NAME" \
+                  --query "[?tags.stage=='production'] | max_by(@, &to_number(version)).version" -o tsv)
+            if [ -z "$V" ]; then
+              V=$(az ml model list -n "$MODEL_NAME" --query "max_by(@, &to_number(version)).version" -o tsv)
+              echo "::warning::no version tagged stage=production; using the latest (v$V)"
+            fi
+          fi
+          echo "V=$V" >> "$GITHUB_ENV"
+          echo "Batch scoring with **$MODEL_NAME:$V**" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Ensure the serving environment image exists
+        run: bash scripts/ensure_serve_env.sh
+
+      - name: Create or update the batch endpoint and deployment
+        run: |
+          if ! az ml batch-endpoint show -n "$BATCH_ENDPOINT" -o none 2>/dev/null; then
+            az ml batch-endpoint create -f endpoints/batch-endpoint.yml -o none
+          fi
+          # batch-deployment create is an upsert (create_or_update), so this also switches versions.
+          az ml batch-deployment create -f endpoints/batch-deployment.yml \
+            --set model="azureml:$MODEL_NAME:$V" --set-default -o none
+
+      - name: Score the data asset (timed per instance count)
+        env:
+          COUNTS: ${{ inputs.instance_counts }}
+        run: |
+          {
+            echo "### Batch scoring runs"
+            echo "| Instances | Job | Wall time (incl. node start) |"
+            echo "|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for N in ${COUNTS:-1 2}; do
+            T0=$(date +%s)
+            JOB=$(az ml batch-endpoint invoke -n "$BATCH_ENDPOINT" --deployment-name hourly \
+                    --input azureml:aiops-model-ready:1 --instance-count "$N" --query name -o tsv)
+            echo "Instances $N: job $JOB"
+            bash scripts/wait_job.sh "$JOB" 60
+            echo "| $N | \`$JOB\` | $(( $(date +%s) - T0 )) s |" >> "$GITHUB_STEP_SUMMARY"
+            echo "LAST_JOB=$JOB" >> "$GITHUB_ENV"
+          done
+
+      - name: Check the output against the data manifest
+        run: |
+          az ml job download -n "$LAST_JOB" --output-name score --download-path batch_out
+          python scripts/batch_check.py --scored batch_out --manifest data/manifests/v1.json \
+            --markdown batch.md
+          { echo "### Output check (job $LAST_JOB)"; cat batch.md; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep batch evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: batch-${{ github.run_id }}
+          path: |
+            batch.md
+            batch_out/
+          if-no-files-found: ignore

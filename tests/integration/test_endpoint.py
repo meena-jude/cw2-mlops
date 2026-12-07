@@ -6,7 +6,7 @@ Skipped unless SCORING_URI is set, so plain `pytest` in CI stays offline.
   DEPLOYMENT     slot to target with the azureml-model-deployment header (e.g. green at 0 %)
   LIVE_SAMPLE    live_sample.json from scripts/make_live_sample.py
   EXPECT_VERSION model version the slot should report
-  AUTH_REQUIRED  1 to also check that missing/wrong keys get 401
+  AUTH_REQUIRED  1 to also check that missing/wrong keys are refused (401/403)
   LIVE_REPORT    optional path for the markdown results table
 """
 
@@ -129,4 +129,5 @@ def test_bad_request_is_400(target, sample, case):
 def test_missing_or_wrong_key_is_401(target, sample, key):
     uri, _, slot = target
     status, _, _, _ = post(uri, payload(sample["columns"], sample["data"][:1]), key, slot)
-    assert status == 401
+    # Azure answers 403 when no key is sent and 401 for a wrong key; both refuse the request.
+    assert status in (401, 403)

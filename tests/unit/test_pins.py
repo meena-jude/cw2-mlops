@@ -1,8 +1,11 @@
-"""Training, model and serving must pin the same library versions, or the endpoint
-could load the model with a different scikit-learn than it was trained with."""
+"""Training, model and serving (Azure image and Docker image) must pin the same library
+versions, or the endpoint could load the model with a different scikit-learn than it was
+trained with."""
 
 import re
 from pathlib import Path
+
+import pytest
 
 from aiops.pyfunc import PIP_REQUIREMENTS
 
@@ -10,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCES = [
     "environments/conda.yml",
     "endpoints/env/conda-serve.yml",
+    "docker/requirements.txt",
     "tests/requirements-serve.txt",
     "requirements-ci.txt",
 ]
@@ -33,6 +37,7 @@ def test_pins_agree_everywhere():
     assert not clashes, clashes
 
 
-def test_serving_image_has_every_model_requirement():
-    serve = _pins((ROOT / "endpoints/env/conda-serve.yml").read_text())
+@pytest.mark.parametrize("image", ["endpoints/env/conda-serve.yml", "docker/requirements.txt"])
+def test_serving_image_has_every_model_requirement(image):
+    serve = _pins((ROOT / image).read_text())
     assert _pins("\n".join(PIP_REQUIREMENTS)).items() <= serve.items()

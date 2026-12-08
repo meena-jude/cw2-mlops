@@ -1,6 +1,7 @@
 """Client demo: send the three sample rows and show the request and the response.
 
     python scripts/client_demo.py --uri <scoring uri> --key <key> [--markdown demo.md]
+    python scripts/client_demo.py --uri http://localhost:5001/score   (local container, no key)
 
 Uses endpoints/sample-request.json (a caught user-report onset, a clear negative and
 an ongoing incident). The key is never printed.
@@ -18,14 +19,14 @@ from endpoint_client import post
 SAMPLE = Path(__file__).resolve().parent.parent / "endpoints" / "sample-request.json"
 
 
-def render(uri: str, request: dict, status: int, body, ms: float) -> str:
+def render(uri: str, request: dict, status: int, body, ms: float, keyed: bool = True) -> str:
     cols = request["input_data"]["columns"]
     rows = request["input_data"]["data"]
     short = [r[:3] + ["..."] for r in rows]
     preview = {"input_data": {"columns": cols[:3] + ["..."], "data": short}}
     lines = [
         f"POST {uri}",
-        "Authorization: Bearer ****",
+        *(["Authorization: Bearer ****"] if keyed else []),
         "Content-Type: application/json",
         "",
         json.dumps(preview, indent=2),
@@ -57,7 +58,7 @@ def main() -> None:
     request = json.loads(Path(args.sample).read_text())
     body = {"input_data": request["input_data"]}
     status, _, response, ms = post(args.uri, body, args.key, args.deployment)
-    text = render(args.uri, request, status, response, ms)
+    text = render(args.uri, request, status, response, ms, keyed=bool(args.key))
     print(text)
     if args.markdown:
         Path(args.markdown).write_text(

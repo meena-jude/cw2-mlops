@@ -1,0 +1,219 @@
+name: docker
+
+# Containerised alternative to the managed endpoint. One image runs the same inference
+# server (azmlinfsrv), the same score.py and the same library pins as the Azure endpoint;
+# the model is mounted at run time, never baked into the image.
+#   pull_request   lint (hadolint), build, size and build time, smoke test. No Azure.
+#   push to main   the same, then serve the newest registered aiops-ew from the container,
+#   or manual      run the integration and labelled live tests cd-deploy runs, a short
+#                  stepped load test, record memory, and publish the tested image to GHCR.
+on:
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - "docker/**"
+      - "endpoints/code/**"
+      - ".github/workflows/docker.yml"
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - "docker/**"
+      - "endpoints/code/**"
+      - ".github/workflows/docker.yml"
+  workflow_dispatch:
+    inputs:
+      model_version:
+        description: "aiops-ew version to serve in the container (latest = newest registered)"
+        default: latest
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RG: rg-cw2-mlops
+  WS: mlw-cw2
+  MODEL_NAME: aiops-ew
+  IMAGE: aiops-ew-serve:${{ github.sha }}
+  LIVE: ${{ github.event_name != 'pull_request' }}
+
+jobs:
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Lint the Dockerfile (hadolint)
+        run: docker run --rm -i hadolint/hadolint:v2.15.1 < Dockerfile
+
+      - name: Build the image
+        run: |
+          start=$(date +%s)
+          docker build --pull -t "$IMAGE" .
+          secs=$(( $(date +%s) - start ))
+          mb=$(( $(docker image inspect "$IMAGE" --format '{{.Size}}') / 1000000 ))
+          base=$(grep -m1 '^FROM' Dockerfile | cut -d' ' -f2)
+          {
+            echo "### Docker image"
+            echo "| Image | Base | Build time | Size |"
+            echo "|---|---|---|---|"
+            echo "| \`$IMAGE\` | \`$base\` | ${secs} s | ${mb} MB |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Smoke test (imports, pins, non-root user)
+        run: |
+          docker run --rm "$IMAGE" python -c "
+          import sys; sys.path.insert(0, 'code')
+          import contract, score, sklearn, mlflow, numpy, pandas
+          print('scikit-learn', sklearn.__version__, '| mlflow', mlflow.__version__)"
+          uid=$(docker run --rm "$IMAGE" id -u)
+          test "$uid" = 10001 || { echo "::error::container runs as uid $uid, expected 10001"; exit 1; }
+
+      # ---- Everything below needs Azure (OIDC trusts main only), so it is skipped on PRs.
+      - uses: actions/setup-python@v7
+        if: env.LIVE == 'true'
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: tests/requirements-serve.txt
+
+      - name: Install the test client (pytest, locust)
+        if: env.LIVE == 'true'
+        run: pip install -r tests/requirements-serve.txt
+
+      - name: Azure login (OIDC, no secret)
+        if: env.LIVE == 'true'
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Resolve and download the model and test data
+        id: version
+        if: env.LIVE == 'true'
+        env:
+          REQUESTED: ${{ inputs.model_version }}
+        run: |
+          az extension add -n ml -y
+          az configure --defaults group="$RG" workspace="$WS"
+          V="${REQUESTED:-latest}"
+          if [ "$V" = "latest" ]; then
+            V=$(az ml model list -n "$MODEL_NAME" --query "max_by(@, &to_number(version)).version" -o tsv)
+          fi
+          az ml model download -n "$MODEL_NAME" -v "$V" --download-path model
+          MLMODEL=$(find model -name MLmodel | head -n 1)
+          test -n "$MLMODEL" || { echo "::error::no MLmodel in model/"; exit 1; }
+          echo "Model file: $MLMODEL"
+          # az ml has no "data download", so copy the data asset's folder from its datastore.
+          DATA_PATH=$(az ml data show -n aiops-model-ready -v 1 --query path -o tsv)
+          DS=${DATA_PATH#*/datastores/}; DS=${DS%%/*}
+          PREFIX=${DATA_PATH#*/paths/}; PREFIX=${PREFIX%/}
+          ACCOUNT=$(az ml datastore show -n "$DS" --query account_name -o tsv)
+          CONTAINER=$(az ml datastore show -n "$DS" --query container_name -o tsv)
+          KEY=$(az storage account keys list -n "$ACCOUNT" -g "$RG" --query "[0].value" -o tsv)
+          echo "::add-mask::$KEY"
+          echo "Data asset aiops-model-ready:1 -> $ACCOUNT/$CONTAINER/$PREFIX"
+          az storage blob download-batch --account-name "$ACCOUNT" --account-key "$KEY" \
+            -s "$CONTAINER" --pattern "$PREFIX/*" -d data --only-show-errors -o none
+          TEST=$(find data -name model_ready_test.csv | head -n 1)
+          test -n "$TEST" || { echo "::error::model_ready_test.csv not found"; exit 1; }
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "DATA_DIR=$(dirname "$TEST")" >> "$GITHUB_ENV"
+          PYTHONPATH=src python scripts/make_live_sample.py --data "$(dirname "$TEST")" \
+            --model model --out live_sample.json
+
+      - name: Run the container (model mounted read-only)
+        if: env.LIVE == 'true'
+        env:
+          V: ${{ steps.version.outputs.version }}
+        run: |
+          docker run -d --name aiops -p 5001:5001 --memory 2g --cpus 2 \
+            -v "$PWD/model:/model:ro" -e MODEL_VERSION="$V" "$IMAGE"
+          for _ in $(seq 1 45); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' aiops)" = healthy ] && break
+            sleep 2
+          done
+          docker ps --filter name=aiops --format 'table {{.Image}}\t{{.Status}}\t{{.Ports}}'
+          [ "$(docker inspect -f '{{.State.Health.Status}}' aiops)" = healthy ] \
+            || { docker logs aiops; exit 1; }
+
+      - name: Integration and labelled live tests (container)
+        if: env.LIVE == 'true'
+        env:
+          SCORING_URI: http://127.0.0.1:5001/score
+          LIVE_SAMPLE: live_sample.json
+          EXPECT_VERSION: ${{ steps.version.outputs.version }}
+          LIVE_REPORT: container_live.md
+        run: |
+          pytest tests/integration -v -p no:cacheprovider
+          python scripts/client_demo.py --uri "$SCORING_URI" --markdown demo.md
+          {
+            echo "### Container serving $MODEL_NAME:$EXPECT_VERSION"
+            cat container_live.md
+            cat demo.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Short stepped load test (1 -> 50 users, 30 s per stage)
+        if: env.LIVE == 'true'
+        env:
+          SCORING_URI: http://127.0.0.1:5001/score
+          LIVE_SAMPLE: live_sample.json
+          STAGE_SECONDS: "30"
+          LOAD_CSV: load_container.csv
+        run: |
+          locust -f tests/load/locustfile.py --headless --only-summary || true
+          docker stats --no-stream --format '{{.MemUsage}} | {{.CPUPerc}}' aiops > stats.txt
+          python scripts/load_report.py --csv load_container.csv \
+            --label "Docker container (1 worker, 2 vCPU runner)" --out load_container
+          {
+            cat load_container.md
+            echo ""
+            echo "Container memory after load: $(cat stats.txt)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Container log on failure
+        if: failure() && env.LIVE == 'true'
+        run: docker logs --tail 100 aiops || true
+
+      # The same model folder, so it can be served from Docker Desktop on a laptop.
+      - uses: actions/upload-artifact@v7
+        if: env.LIVE == 'true'
+        with:
+          name: model-aiops-ew-v${{ steps.version.outputs.version }}
+          path: model/
+          retention-days: 14
+
+      - uses: actions/upload-artifact@v7
+        if: env.LIVE == 'true'
+        with:
+          name: container-evidence
+          path: |
+            container_live.md
+            demo.md
+            load_container.*
+
+      - name: Publish the tested image to GHCR
+        if: env.LIVE == 'true'
+        env:
+          V: ${{ steps.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          REPO="ghcr.io/${GITHUB_REPOSITORY,,}/aiops-ew-serve"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag "$IMAGE" "$REPO:$GITHUB_SHA"
+          docker tag "$IMAGE" "$REPO:latest"
+          docker push "$REPO:$GITHUB_SHA"
+          docker push "$REPO:latest"
+          echo "Published \`$REPO:$GITHUB_SHA\` (tested with $MODEL_NAME:$V)" >> "$GITHUB_STEP_SUMMARY"

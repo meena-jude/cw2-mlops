@@ -1,0 +1,8 @@
+# Serving stack for the Docker image (same pins as endpoints/env/conda-serve.yml;
+# tests/unit/test_pins.py fails if they drift apart).
+numpy==2.2.6
+pandas==2.2.2
+scipy==1.15.3
+scikit-learn==1.6.1
+mlflow-skinny==2.22.5
+azureml-inference-server-http==1.6.1

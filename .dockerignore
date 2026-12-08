@@ -1,0 +1,5 @@
+# Build context = only what the image needs (keeps data, models and secrets out).
+*
+!docker/requirements.txt
+!endpoints/code/
+**/__pycache__

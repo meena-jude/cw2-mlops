@@ -44,6 +44,19 @@ class EarlyWarningModel(mlflow.pyfunc.PythonModel):
         return pd.DataFrame({"probability": p, "alert": (p >= self.threshold).astype(int)})
 
 
+def load_fitted(root) -> tuple[object, float, list[str]]:
+    """(fitted model, threshold, features) from a saved or downloaded pyfunc.
+
+    `az ml model download` nests the model folder, so MLmodel is searched for below root.
+    """
+    found = sorted(Path(root).rglob("MLmodel"))
+    if not found:
+        raise FileNotFoundError(f"no MLmodel under {root}")
+    artifacts = found[0].parent / "artifacts"
+    meta = json.loads((artifacts / "meta.json").read_text())
+    return joblib.load(artifacts / "model.joblib"), float(meta["threshold"]), list(meta["features"])
+
+
 def save(path, model, threshold: float, feature_names: list[str], example: pd.DataFrame) -> None:
     """Write the pyfunc to `path` (replaced if it exists, e.g. on a job retry)."""
     path = Path(path)

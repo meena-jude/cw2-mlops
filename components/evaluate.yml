@@ -14,6 +14,10 @@ inputs:
     type: uri_folder
   model_dir:
     type: uri_folder
+  champion:
+    type: mlflow_model
+    optional: true
+    description: production model to re-score on the same data (the gate's bar)
 outputs:
   candidate:
     type: uri_folder
@@ -21,4 +25,5 @@ command: >-
   python -m aiops.assess
   --data ${{inputs.data}}
   --model_dir ${{inputs.model_dir}}
+  $[[--champion ${{inputs.champion}}]]
   --out ${{outputs.candidate}}

@@ -1,0 +1,17 @@
+$schema: https://azuremlschemas.azureedge.net/latest/data.schema.json
+name: aiops-model-ready
+version: "2"
+type: uri_folder
+# Built by the monitor workflow (python -m aiops.replay); Studio fallback: upload the folder.
+path: ../../cw2data/aiops-v2
+description: >-
+  Phase 4 retraining data. Same rows and 87 features as v1, re-split by time after the
+  monitor's refresh trigger: train = v1 train + val (to 2024-11-12 16:00) + replayed
+  production weeks to 2024-12-08, val = 2024-12-09 to 2024-12-29, test = frozen
+  hold-out from 2024-12-30 (never scored by the monitor). md5 and row counts in
+  data/manifests/v2.json.
+tags:
+  project: cw2
+  parent: azureml:aiops-model-ready:1
+  built_by: aiops.replay
+  manifest: data/manifests/v2.json

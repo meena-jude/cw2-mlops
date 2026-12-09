@@ -5,6 +5,8 @@ on what the sweep happened to log. On the same checked data this step:
   - picks the alert threshold on validation onset hours (A1) and scores val + test;
   - adds the evidence the gate needs: deployment-level bootstrap CI, behaviour checks;
   - refits the baselines (persistence, logistic) and a no-incident_now ablation;
+  - with --champion, re-scores the production model on the same rows (its threshold
+    re-selected on these val onset hours) so the gate compares like with like;
   - saves the MLflow pyfunc, reloads it, checks parity and times single-row calls.
 Writes --out/report.json (read by scripts/gate.py) and --out/model (what gets registered).
 """
@@ -82,14 +84,36 @@ def serving_checks(path: Path, model, X_val, seed: int) -> dict:
     }
 
 
-def assess(data_dir, model_dir, seed: int = 42, n_boot: int = 500):
+def rescore_champion(champion_dir, data, keys, columns) -> tuple[dict, dict, dict]:
+    """The production model scored on this run's data, with a fairly chosen threshold.
+
+    Its threshold is re-selected on this run's validation onset hours by the same rule as
+    the candidate's, so the gate compares models, not thresholds picked on older data.
+    """
+    from aiops.pyfunc import load_fitted
+
+    model, deployed_thr, feats = load_fitted(champion_dir)
+    if feats != list(columns):
+        raise ValueError("champion was trained on different features; cannot compare")
+    thr = threshold.select_for_model(model, *data["val"])
+    metrics, score, pred = score_model(model, data, keys, thr)
+    block = {"threshold": thr, "deployed_threshold": deployed_thr,
+             "threshold_rule": "max F1 on this run's val onset hours", "metrics": metrics}
+    return block, score, pred
+
+
+def assess(data_dir, model_dir, seed: int = 42, n_boot: int = 500, champion_dir=None):
     """Return (report, figures, model, threshold, X_val) for the best trial."""
     data, keys = load_checked_data(data_dir)
+    checks_file = Path(data_dir) / "checks.json"
+    checks = json.loads(checks_file.read_text()) if checks_file.exists() else None
+    data_version = checks["data"].rsplit(":", 1)[-1] if checks else "1"
     X_val, y_val = data["val"]
     model_dir = Path(model_dir)
     model = joblib.load(model_dir / "model.joblib")
     trial = json.loads((model_dir / "params.json").read_text())
     name = trial["model"]
+    iteration = models.iteration(name, data_version)
     hp = models.hyperparameters(name, **{k: trial.get(k) for k in models.HGB_DEFAULTS})
 
     thr = threshold.select_for_model(model, X_val, y_val)
@@ -113,6 +137,15 @@ def assess(data_dir, model_dir, seed: int = 42, n_boot: int = 500):
     })
     cand.update(evaluate.behaviour_checks(model, X_val, thr, "val", seed))
 
+    champ = None
+    if champion_dir:
+        champ, ch_score, ch_pred = rescore_champion(champion_dir, data, keys, X_val.columns)
+        gain = evaluate.bootstrap_pr_auc_ci(
+            y_val, score["val"], groups, baseline=ch_score["val"], n_boot=n_boot, seed=seed
+        )
+        cand.update({"val_pr_auc_gain_vs_champion_ci_low": gain[0],
+                     "val_pr_auc_gain_vs_champion_ci_high": gain[1]})
+
     ablation = {}
     if name != "persistence":
         abl, _, _ = fit_and_score(WithoutNow(clone(model)), data, keys)
@@ -122,10 +155,13 @@ def assess(data_dir, model_dir, seed: int = 42, n_boot: int = 500):
 
     X_test, y_test = data["test"]
     onset = features.onset_mask(X_test)
-    label = f"iter{models.ITERATION[name]} {name}"
+    label = f"iter{iteration} {name}"
     scores = {"iter0 persistence": pers_score["test"], "iter1 logreg": lr_score["test"]}
-    scores[label] = score["test"]
     preds = {"iter0 persistence": pers_pred["test"], "iter1 logreg": lr_pred["test"]}
+    if champ:
+        scores["champion (production)"] = ch_score["test"]
+        preds["champion (production)"] = ch_pred["test"]
+    scores[label] = score["test"]
     preds[label] = pred["test"]
     figures = {
         "test_confusion_matrix": evaluate.plot_confusion(y_test, pred["test"], f"{label} (test)"),
@@ -139,11 +175,11 @@ def assess(data_dir, model_dir, seed: int = 42, n_boot: int = 500):
         ),
     }
 
-    checks_file = Path(data_dir) / "checks.json"
     report = {
         "candidate": {
             "model": name,
-            "iteration": models.ITERATION[name],
+            "iteration": iteration,
+            "data": checks["data"] if checks else None,
             "threshold": thr,
             "threshold_rule": "max F1 on val onset hours",
             "hyperparameters": hp,
@@ -152,8 +188,10 @@ def assess(data_dir, model_dir, seed: int = 42, n_boot: int = 500):
         "metrics": cand,
         "baselines": {"persistence": {"threshold": 0.5, **pers}, "logreg": logreg},
         "ablation_no_incident_now": ablation,
-        "data_checks": json.loads(checks_file.read_text()) if checks_file.exists() else None,
+        "data_checks": checks,
     }
+    if champ:
+        report["champion"] = champ
     return report, figures, model, thr, X_val
 
 
@@ -169,13 +207,15 @@ def main(argv=None) -> None:
     p.add_argument("--data", required=True, help="checked data from the validate step")
     p.add_argument("--model_dir", required=True, help="model_output of the best sweep trial")
     p.add_argument("--out", required=True)
+    p.add_argument("--champion", help="production model (MLflow pyfunc) to re-score on this data")
     p.add_argument("--seed", type=int, default=42)
     args = p.parse_args(argv)
     import mlflow
 
     from aiops import pyfunc
 
-    report, figures, model, thr, X_val = assess(args.data, args.model_dir, args.seed)
+    report, figures, model, thr, X_val = assess(args.data, args.model_dir, args.seed,
+                                                champion_dir=args.champion)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     pyfunc.save(out / "model", model, thr, list(X_val.columns), X_val.head(5))
@@ -190,6 +230,10 @@ def main(argv=None) -> None:
         for base, values in report["baselines"].items():
             mlflow.log_metrics(finite(values, f"{base}_"))
         mlflow.log_metrics(finite(report["ablation_no_incident_now"], "ablation_"))
+        if "champion" in report:
+            ch = report["champion"]
+            mlflow.log_metrics(finite({"threshold": ch["threshold"], **ch["metrics"]},
+                                      "champion_"))
         for fig_name, fig in figures.items():
             mlflow.log_figure(fig, f"figures/{fig_name}.png")
         mlflow.log_dict(report, "report.json")

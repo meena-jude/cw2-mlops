@@ -45,6 +45,23 @@ def test_regression_against_the_latest_champion_is_blocked():
     assert result["failed"] == ["2b", "3b"]
 
 
+def test_the_production_champion_rescored_on_this_data_is_the_bar():
+    registry = [
+        {"version": "2", "tags": {**STRONG, "stage": "production"}},
+        {"version": "3", "tags": WEAK},  # newer, registered but never deployed
+    ]
+    assert gate.run_gate(make_report(), registry)["bar"] == "champion v2"
+
+    report = make_report(val_pr_auc=0.94)
+    report["champion"] = {"threshold": 0.2, "deployed_threshold": 0.25,
+                          "metrics": {"val_pr_auc": 0.93, "val_onset_f1": 0.5,
+                                      "val_brier": 0.09}}
+    result = gate.run_gate(report, registry)
+    assert result["bar"].startswith("champion v2 re-scored")
+    assert result["bar_source"] == "re-scored"
+    assert result["passed"]  # 0.94 fails the stored tag (0.959) but beats the re-scored 0.93
+
+
 def test_missing_evidence_fails_instead_of_passing():
     report = make_report(val_behaviour_noise_flip_rate=float("nan"))
     del report["metrics"]["serving_latency_p95_ms"]

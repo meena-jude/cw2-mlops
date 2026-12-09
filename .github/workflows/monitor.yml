@@ -118,8 +118,8 @@ jobs:
             --manifest data/manifests/v2.json
           az ml data create --name "$DATA_NAME" --version 2 --type uri_folder --path data_v2 \
             --description "v1 re-split by time: train < 2024-12-09, val < 2024-12-30, test = frozen hold-out" \
-            --tags source="$DATA_NAME:1" built_by=monitor trigger_week="$WEEK" \
-                   manifest=data/manifests/v2.json git_sha="$GITHUB_SHA" -o none
+            --set tags.source="$DATA_NAME:1" tags.built_by=monitor tags.trigger_week="$WEEK" \
+                   tags.manifest=data/manifests/v2.json tags.git_sha="$GITHUB_SHA" -o none
           echo "Registered **$DATA_NAME:2** (md5 checked against data/manifests/v2.json)" \
             | tee -a "$GITHUB_STEP_SUMMARY"
 

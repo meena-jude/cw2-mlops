@@ -80,6 +80,7 @@ jobs:
           CONTAINER=$(az ml datastore show -n "$DS" --query container_name -o tsv)
           KEY=$(az storage account keys list -n "$ACCOUNT" -g "$RG" --query "[0].value" -o tsv)
           echo "::add-mask::$KEY"
+          mkdir -p datav1
           az storage blob download-batch --account-name "$ACCOUNT" --account-key "$KEY" \
             -s "$CONTAINER" --pattern "$PREFIX/*" -d datav1 --only-show-errors -o none
           ABT=$(find datav1 -name abt_clean.csv | head -n 1)

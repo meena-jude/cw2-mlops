@@ -4,7 +4,8 @@ experiment_name: aiops-incident-early-warning
 display_name: train-pipeline
 description: >-
   CD training pipeline: validate data -> hyperparameter sweep (val only) -> evaluate the
-  best trial on val and test against baselines. The regression gate and registration run
+  best trial on val and test against baselines and the re-scored production champion.
+  The regression gate and registration run
   in GitHub Actions (cd-train.yml) on the evaluate step's report.json.
 tags:
   project: cw2
@@ -22,6 +23,11 @@ inputs:
     type: uri_file
     path: ../data/manifests/v1.json
   model: hgb
+  # Production champion, re-scored by the evaluate step on this run's data (cd-train.yml
+  # sets the version from the registry: highest version tagged stage=production).
+  champion:
+    type: mlflow_model
+    path: azureml:aiops-ew:2
 
 outputs:
   candidate:
@@ -81,5 +87,6 @@ jobs:
     inputs:
       data: ${{parent.jobs.validate.outputs.checked}}
       model_dir: ${{parent.jobs.sweep_step.outputs.model_output}}
+      champion: ${{parent.inputs.champion}}
     outputs:
       candidate: ${{parent.outputs.candidate}}

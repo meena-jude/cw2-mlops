@@ -1,0 +1,36 @@
+{
+  "name": "aiops-model-ready",
+  "version": "2",
+  "created_utc": "2026-12-07T19:45:35Z",
+  "files": {
+    "abt_clean.csv": {
+      "md5": "d7e1b64ab07f2e806474ea2a35872859",
+      "bytes": 45467842,
+      "rows": 46167
+    },
+    "data_quality_log.csv": {
+      "md5": "b66bce97b38fef8c87e560e9e3f29194",
+      "bytes": 1594,
+      "rows": 22
+    },
+    "model_ready_test.csv": {
+      "md5": "48c430733ff50baa4ae14586a11fd7d5",
+      "bytes": 1004848,
+      "rows": 1133
+    },
+    "model_ready_train.csv": {
+      "md5": "838b8333f4aa79a09c422f4e8c0b0e6a",
+      "bytes": 36685696,
+      "rows": 41313
+    },
+    "model_ready_val.csv": {
+      "md5": "a581b26728c0f10b61c0a2e74ff258ba",
+      "bytes": 3080149,
+      "rows": 3471
+    },
+    "preprocessing_bundle.joblib": {
+      "md5": "c5b55ab33bdf1f7638b626a119582506",
+      "bytes": 21117
+    }
+  }
+}

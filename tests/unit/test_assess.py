@@ -34,3 +34,22 @@ def test_assess_builds_a_gate_ready_candidate_and_servable_model(data_dir, tmp_p
     assert out["alert"].tolist() == expected
     with pytest.raises(mlflow.exceptions.MlflowException):  # schema: a missing feature is rejected
         served.predict(X.drop(columns="minmax__cpu"))
+
+
+def test_champion_is_rescored_with_the_same_threshold_rule(data_dir, tmp_path, monkeypatch):
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", (tmp_path / "mlruns").as_uri())
+    trial = tmp_path / "trial"
+    train.main(["--data", str(data_dir), "--model", "hgb", "--splits", "val",
+                "--max_iter", "50", "--out", str(trial)])
+    assess.main(["--data", str(data_dir), "--model_dir", str(trial), "--out", str(tmp_path / "a")])
+    # The same model as its own champion: identical scores, threshold and zero gain.
+    assess.main(["--data", str(data_dir), "--model_dir", str(trial), "--out", str(tmp_path / "b"),
+                 "--champion", str(tmp_path / "a")])
+
+    report = json.loads((tmp_path / "b" / "report.json").read_text())
+    champ, m = report["champion"], report["metrics"]
+    assert champ["threshold"] == report["candidate"]["threshold"]
+    assert champ["metrics"]["val_pr_auc"] == m["val_pr_auc"]
+    assert m["val_pr_auc_gain_vs_champion_ci_low"] == m["val_pr_auc_gain_vs_champion_ci_high"] == 0
+    registry = [{"version": "1", "tags": {"stage": "production"}}]
+    assert gate.run_gate(report, registry)["bar_source"] == "re-scored"

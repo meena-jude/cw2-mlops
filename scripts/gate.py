@@ -4,8 +4,10 @@ Runs on the GitHub runner after the Azure ML pipeline (stdlib only):
   python3 scripts/gate.py --report report.json --registry registry.json \
       --manifest data/manifests/v1.json --git-sha "$GITHUB_SHA" --pipeline-job "$RUN" --out gate
 
-The bar is the current champion (latest aiops-ew version in the registry, read from
-its tags). With no champion yet, the bar is the logistic baseline refitted in the same run.
+The bar is the production champion (highest aiops-ew version tagged stage=production,
+else the latest). When the evaluate step re-scored it on this run's data (report
+"champion"), those numbers are the bar; otherwise the metrics stored in its tags are.
+With no champion yet, the bar is the logistic baseline refitted in the same run.
 Writes gate.json, summary.md and tags.txt (registration tags, one key=value per line);
 exits 1 if any rule fails, so the workflow skips registration and opens an issue.
 """
@@ -29,10 +31,12 @@ BAR_KEYS = ("val_pr_auc", "val_onset_f1", "val_brier")
 
 
 def champion(registry: list[dict]) -> dict | None:
-    """Latest registered version, i.e. the model the last passing run promoted."""
+    """The production model: highest version tagged stage=production (cd-deploy sets it),
+    else the latest version (before the first deployment)."""
     if not registry:
         return None
-    return max(registry, key=lambda m: int(m["version"]))
+    live = [m for m in registry if (m.get("tags") or {}).get("stage") == "production"]
+    return max(live or registry, key=lambda m: int(m["version"]))
 
 
 def bar_from(report: dict, registry: list[dict]) -> tuple[str, dict]:
@@ -40,6 +44,11 @@ def bar_from(report: dict, registry: list[dict]) -> tuple[str, dict]:
     if champ is None:
         base = report["baselines"]["logreg"]
         return "logistic baseline (no champion yet)", {k: base[k] for k in BAR_KEYS}
+    rescored = (report.get("champion") or {}).get("metrics")
+    if rescored:
+        # Same rows and threshold rule as the candidate: a fair head-to-head.
+        return (f"champion v{champ['version']} re-scored on this run's validation data",
+                {k: float(rescored[k]) for k in BAR_KEYS})
     tags = champ.get("tags") or {}
     missing = [k for k in BAR_KEYS if k not in tags]
     if missing:
@@ -127,6 +136,26 @@ def summary_markdown(gate: dict, report: dict) -> str:
         limit = f"{r['op']} {fmt(r['limit'])}"
         lines.append(f"| {r['id']} | {r['name']} | {fmt(r['value'])} | {limit} | {mark} |")
     caught = m["test_onset_recall_user_report"] * m["test_onset_positives_user_report"]
+    champ = report.get("champion")
+    if champ:
+        cm = champ["metrics"]
+        lines += [
+            "",
+            "| Same rows, same threshold rule | val PR-AUC | val onset F1 | val Brier | "
+            "test PR-AUC | test onset recall (user reports) |",
+            "|---|---|---|---|---|---|",
+        ]
+        for who, v, t in (("candidate", m, cand["threshold"]),
+                          (f"champion (threshold {champ['deployed_threshold']:.3f} -> "
+                           f"{champ['threshold']:.3f})", cm, None)):
+            name = who if t is None else f"{who} (threshold {t:.3f})"
+            lines.append(f"| {name} | {v['val_pr_auc']:.4f} | {v['val_onset_f1']:.4f} | "
+                         f"{v['val_brier']:.4f} | {v['test_pr_auc']:.4f} | "
+                         f"{v['test_onset_recall_user_report']:.1%} |")
+        if "val_pr_auc_gain_vs_champion_ci_low" in m:
+            lines += ["", "Val PR-AUC gain vs champion, 95% CI (paired, by deployment): "
+                      f"{m['val_pr_auc_gain_vs_champion_ci_low']:+.4f} to "
+                      f"{m['val_pr_auc_gain_vs_champion_ci_high']:+.4f} (reported, not a rule)."]
     lines += [
         "",
         f"Headline (test, reported only): user-reported incidents flagged an hour early = "
@@ -141,6 +170,8 @@ def run_gate(report: dict, registry: list[dict]) -> dict:
     rules = evaluate_rules(report, bar)
     failed = [r["id"] for r in rules if not r["passed"]]
     return {"passed": not failed, "failed": failed, "bar": bar_name, "bar_values": bar,
+            "bar_source": "re-scored" if "re-scored" in bar_name else
+            "logistic" if bar_name.startswith("logistic") else "registry tags",
             "rules": rules}
 
 

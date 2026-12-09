@@ -3,6 +3,8 @@ name: cd-train
 # Continuous training: a merge to main that changes code, components, pipeline, environment
 # or the data manifest retrains in Azure ML, then a regression gate decides whether the
 # candidate is registered. A failed gate keeps the champion and opens an issue.
+# monitor.yml dispatches it with data_version=2 when the drift monitor asks for a retrain.
+# The production champion is re-scored inside the pipeline on the same data (fair bar).
 on:
   push:
     branches: [main]
@@ -21,6 +23,11 @@ on:
         type: choice
         options: [hgb, logreg]
         default: hgb
+      data_version:
+        description: "Data asset version (2 = data v2 built by the drift monitor, plan 4.3)"
+        type: choice
+        options: ["1", "2"]
+        default: "1"
 
 permissions:
   id-token: write
@@ -36,6 +43,7 @@ env:
   WS: mlw-cw2
   MODEL_NAME: aiops-ew
   MODEL: ${{ inputs.model || 'hgb' }}
+  DATA_VERSION: ${{ inputs.data_version || '1' }}
 
 jobs:
   train-gate-register:
@@ -56,6 +64,19 @@ jobs:
           az extension add -n ml -y
           az configure --defaults group="$RG" workspace="$WS"
 
+      - name: Read registry (production champion)
+        run: |
+          if ! az ml model list -n "$MODEL_NAME" -o json > registry.json 2> list.err; then
+            cat list.err; exit 1
+          fi
+          CHAMP_V=$(python3 -c 'import json, sys; sys.path.insert(0, "scripts"); import gate
+          c = gate.champion(json.load(open("registry.json"))); print(c["version"] if c else "")')
+          if [ -z "$CHAMP_V" ]; then
+            echo "::error::No $MODEL_NAME version in the registry to compare against"; exit 1
+          fi
+          echo "CHAMP_V=$CHAMP_V" >> "$GITHUB_ENV"
+          echo "Champion re-scored in the pipeline: **$MODEL_NAME:$CHAMP_V**; data: **aiops-model-ready:$DATA_VERSION**" | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Submit training pipeline
         run: |
           EXTRA=()
@@ -65,8 +86,12 @@ jobs:
                    jobs.sweep_step.limits.max_concurrent_trials=1)
           fi
           RUN=$(az ml job create -f pipelines/train_pipeline.yml \
-                  --set inputs.model="$MODEL" display_name="cd-$MODEL-${GITHUB_SHA::7}" \
-                        tags.git_sha="$GITHUB_SHA" tags.trigger="$GITHUB_EVENT_NAME" "${EXTRA[@]}" \
+                  --set inputs.model="$MODEL" display_name="cd-$MODEL-d$DATA_VERSION-${GITHUB_SHA::7}" \
+                        inputs.data.path="azureml:aiops-model-ready:$DATA_VERSION" \
+                        inputs.manifest.path="../data/manifests/v$DATA_VERSION.json" \
+                        inputs.champion.path="azureml:$MODEL_NAME:$CHAMP_V" \
+                        tags.git_sha="$GITHUB_SHA" tags.trigger="$GITHUB_EVENT_NAME" \
+                        tags.data_version="$DATA_VERSION" "${EXTRA[@]}" \
                   --query name -o tsv)
           echo "RUN=$RUN" >> "$GITHUB_ENV"
           STUDIO=$(az ml job show -n "$RUN" --query services.Studio.endpoint -o tsv)
@@ -101,22 +126,11 @@ jobs:
           echo "CHILD=$CHILD" >> "$GITHUB_ENV"
           echo "CAND_DIR=$(dirname "$REPORT")" >> "$GITHUB_ENV"
 
-      - name: Read registry (current champion)
-        run: |
-          if az ml model list -n "$MODEL_NAME" -o json > registry.json 2> list.err; then
-            echo "Registered versions: $(python3 -c 'import json; print(len(json.load(open("registry.json"))))')"
-          elif [ "$(az ml model list --query "length([?name=='$MODEL_NAME'])" -o tsv)" = "0" ]; then
-            echo "No $MODEL_NAME in the registry yet: the bar is the logistic baseline"
-            echo '[]' > registry.json
-          else
-            cat list.err; exit 1
-          fi
-
       - name: Regression gate
         id: gate
         run: |
           python3 scripts/gate.py --report "$CAND_DIR/report.json" --registry registry.json \
-            --manifest data/manifests/v1.json --git-sha "$GITHUB_SHA" \
+            --manifest "data/manifests/v$DATA_VERSION.json" --git-sha "$GITHUB_SHA" \
             --pipeline-job "$RUN" --out gate
 
       - name: Register candidate as the new champion
@@ -147,7 +161,7 @@ jobs:
             echo "The champion stays in the registry; nothing was registered."
           } > issue.md
           gh issue create --repo "$GITHUB_REPOSITORY" \
-            --title "Regression gate blocked $MODEL candidate (${GITHUB_SHA::7})" \
+            --title "Regression gate blocked $MODEL candidate on data v$DATA_VERSION (${GITHUB_SHA::7})" \
             --body-file issue.md
 
       - name: Keep gate evidence

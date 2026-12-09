@@ -1,0 +1,140 @@
+name: monitor
+
+# Drift monitor and retraining trigger (plan 4.4). Replays the test period before the
+# frozen hold-out as weekly production slices and checks the production model on them:
+# feature drift (PSI, KS) and weekly label shift only warn; a significant label shift,
+# a recall drop or enough new labelled data (refresh) asks for a retrain. Then it
+# registers data v2 (rebuilt from v1 and checked against data/manifests/v2.json) and
+# starts cd-train on it; cd-train's gate decides whether the retrained model replaces
+# the champion.
+on:
+  schedule:
+    - cron: "0 6 * * 1" # Mondays 06:00 UTC; disable the workflow after the coursework
+  workflow_dispatch:
+    inputs:
+      dispatch_retrain:
+        description: "Start cd-train on data v2 if the monitor asks for a retrain"
+        type: boolean
+        default: true
+
+permissions:
+  id-token: write
+  contents: read
+  actions: write # gh workflow run cd-train.yml
+
+concurrency:
+  group: monitor
+  cancel-in-progress: false
+
+env:
+  RG: rg-cw2-mlops
+  WS: mlw-cw2
+  MODEL_NAME: aiops-ew
+  DATA_NAME: aiops-model-ready
+  DISPATCH: ${{ github.event_name == 'schedule' || inputs.dispatch_retrain }}
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-ci.txt
+
+      - name: Install dependencies (CI pins = training pins)
+        run: pip install -r requirements-ci.txt
+
+      - name: Azure login (OIDC, no secret)
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Set up Azure ML CLI
+        run: |
+          az extension add -n ml -y
+          az configure --defaults group="$RG" workspace="$WS"
+
+      - name: Download the production model
+        run: |
+          az ml model list -n "$MODEL_NAME" -o json > registry.json
+          V=$(python3 -c 'import json, sys; sys.path.insert(0, "scripts"); import gate
+          c = gate.champion(json.load(open("registry.json"))); print(c["version"] if c else "")')
+          test -n "$V" || { echo "::error::no $MODEL_NAME model registered"; exit 1; }
+          az ml model download -n "$MODEL_NAME" -v "$V" --download-path model
+          echo "PROD_V=$V" >> "$GITHUB_ENV"
+
+      - name: Download data v1
+        run: |
+          # az ml has no "data download", so copy the data asset's folder from its datastore.
+          DATA_PATH=$(az ml data show -n "$DATA_NAME" -v 1 --query path -o tsv)
+          DS=${DATA_PATH#*/datastores/}; DS=${DS%%/*}
+          PREFIX=${DATA_PATH#*/paths/}; PREFIX=${PREFIX%/}
+          ACCOUNT=$(az ml datastore show -n "$DS" --query account_name -o tsv)
+          CONTAINER=$(az ml datastore show -n "$DS" --query container_name -o tsv)
+          KEY=$(az storage account keys list -n "$ACCOUNT" -g "$RG" --query "[0].value" -o tsv)
+          echo "::add-mask::$KEY"
+          az storage blob download-batch --account-name "$ACCOUNT" --account-key "$KEY" \
+            -s "$CONTAINER" --pattern "$PREFIX/*" -d datav1 --only-show-errors -o none
+          ABT=$(find datav1 -name abt_clean.csv | head -n 1)
+          test -n "$ABT" || { echo "::error::abt_clean.csv not found"; exit 1; }
+          DATA_DIR=$(dirname "$ABT")
+          python3 -c 'import json, sys; sys.path.insert(0, "src")
+          from aiops.validate import check_manifest
+          print(check_manifest(sys.argv[1], json.load(open("data/manifests/v1.json"))), "files match v1")' "$DATA_DIR"
+          echo "DATA_DIR=$DATA_DIR" >> "$GITHUB_ENV"
+
+      - name: Drift monitor
+        id: drift
+        run: |
+          PYTHONPATH=src python -m aiops.drift --data "$DATA_DIR" --model model \
+            --model-label "$MODEL_NAME:$PROD_V" --out drift
+
+      - name: Keep monitor evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: drift-${{ github.run_id }}
+          path: drift/
+          if-no-files-found: ignore
+
+      - name: Register data v2 (replayed weeks join the training data)
+        if: steps.drift.outputs.retrain == 'true'
+        env:
+          WEEK: ${{ steps.drift.outputs.week }}
+        run: |
+          if az ml data show -n "$DATA_NAME" -v 2 -o none 2> /dev/null; then
+            echo "$DATA_NAME:2 is already registered" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          PYTHONPATH=src python -m aiops.replay --v1 "$DATA_DIR" --out data_v2 \
+            --manifest data/manifests/v2.json
+          az ml data create --name "$DATA_NAME" --version 2 --type uri_folder --path data_v2 \
+            --description "v1 re-split by time: train < 2024-12-09, val < 2024-12-30, test = frozen hold-out" \
+            --tags source="$DATA_NAME:1" built_by=monitor trigger_week="$WEEK" \
+                   manifest=data/manifests/v2.json git_sha="$GITHUB_SHA" -o none
+          echo "Registered **$DATA_NAME:2** (md5 checked against data/manifests/v2.json)" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Start retraining (cd-train on data v2)
+        if: steps.drift.outputs.retrain == 'true' && env.DISPATCH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          DONE=$(python3 -c 'import json
+          r = json.load(open("registry.json"))
+          print(any((m.get("tags") or {}).get("data_asset") == "azureml:aiops-model-ready:2" for m in r))')
+          if [ "$DONE" = "True" ]; then
+            echo "A model trained on data v2 is already registered; no new retrain" \
+              | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh workflow run cd-train.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
+            -f model=hgb -f data_version=2
+          echo "Started **cd-train** on data v2 (see the Actions tab)" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -36,7 +36,7 @@ env:
   WS: mlw-cw2
   MODEL_NAME: aiops-ew
   ENDPOINT: aiops-ew-b01041672
-  TTL_HOURS: "4"
+  TTL_HOURS: "24"
   RUN_LOAD: ${{ github.event_name == 'workflow_dispatch' && inputs.run_load_test }}
 
 jobs:
